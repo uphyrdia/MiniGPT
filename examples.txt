@@ -1,0 +1,4 @@
+Planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, Neptune.
+Weekdays: Monday, Tuesday, Wednesday, Thursday, Friday.
+Seasons: spring, summer, autumn, winter.
+Numbers: zero, one, two, three, four, five, six, seven, eight, nine.
