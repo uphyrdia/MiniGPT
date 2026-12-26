@@ -1,4 +1,3 @@
-"""A decoder-only GPT. One token is one UTF-8 byte. No KV cache yet."""
 from dataclasses import dataclass
 from math import sqrt
 
@@ -21,6 +20,46 @@ class GPTConfig:
             raise ValueError("Use positive sizes and make d_model divisible by n_heads.")
 
 
+class RotaryPositionEmbedding(nn.Module):
+    def __init__(self, head_dim, base=10000):
+        super().__init__()
+        assert head_dim % 2 == 0
+        inv_freq = 1.0 / ( # Angular frequencies
+            base ** (torch.arange(0, head_dim, 2).float() / head_dim)
+        )
+        self.register_buffer("inv_freq", inv_freq)
+
+    def forward(self, x, offset=0):
+        # x: [batch, num_heads, seq_len, head_dim]
+        seq_len = x.shape[-2]
+
+        # 1. Token positions
+        positions = torch.arange(
+            offset,
+            offset + seq_len,
+            device=x.device,
+            dtype=torch.float32
+        )
+
+        # 2. Rotation angles
+        angles = torch.outer(positions, self.inv_freq.float())
+
+        # 3. Compute trigonometric values
+        c = angles.cos().to(x.dtype)
+        s = angles.sin().to(x.dtype)
+
+        # 4. Split coordinates
+        x_even = x[..., 0::2]
+        x_odd = x[..., 1::2]
+
+        # 5. Rotate
+        y_even = x_even * c - x_odd * s
+        y_odd = x_even * s + x_odd * c
+
+        # 6. Reassemble
+        return torch.stack([y_even, y_odd], dim=-1).flatten(-2)
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, cfg: GPTConfig):
         super().__init__()
@@ -28,6 +67,7 @@ class CausalSelfAttention(nn.Module):
         self.head_dim = cfg.d_model // cfg.n_heads
         # One projection is equivalent to three independent linear maps.
         self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model)
+        self.rope = RotaryPositionEmbedding(head_dim=self.head_dim)
         self.out = nn.Linear(cfg.d_model, cfg.d_model)
         allowed = torch.ones(cfg.max_seq_len, cfg.max_seq_len, dtype=torch.bool).tril()
         self.register_buffer("allowed", allowed, persistent=False)
@@ -40,12 +80,12 @@ class CausalSelfAttention(nn.Module):
         k = k.reshape(B, T, H, D).transpose(1, 2)
         v = v.reshape(B, T, H, D).transpose(1, 2)
 
-        past_len = 0
-
+        offset = (0 if kv_cache is None else kv_cache[0].size(2))
+        q = self.rope(q, offset=offset)
+        k = self.rope(k, offset=offset)
+        
         if kv_cache is not None:
             past_k, past_v = kv_cache
-            past_len = past_k.size(2)
-
             k = torch.cat([past_k, k], dim=2)
             v = torch.cat([past_v, v], dim=2)
 
@@ -53,7 +93,7 @@ class CausalSelfAttention(nn.Module):
         scores = scores / sqrt(D)
 
         if T > 1:
-            mask = self.allowed[past_len : past_len + T, : past_len + T]
+            mask = self.allowed[offset : offset + T, : offset + T]
             scores = scores.masked_fill(~mask, float("-inf"))
 
         weights = F.softmax(scores, dim=-1)
@@ -66,25 +106,26 @@ class CausalSelfAttention(nn.Module):
 class FeedForward(nn.Module):
     def __init__(self, cfg: GPTConfig):
         super().__init__()
-        self.up = nn.Linear(cfg.d_model, cfg.d_ff)
-        self.down = nn.Linear(cfg.d_ff, cfg.d_model)
+        self.up = nn.Linear(cfg.d_model, 2 * cfg.d_ff, bias=False)
+        self.down = nn.Linear(cfg.d_ff, cfg.d_model, bias=False)
 
     def forward(self, x):
-        return self.down(F.gelu(self.up(x)))
+        gate, value = self.up(x).chunk(2, dim=-1)
+        return self.down(F.gelu(gate) * value)
 
 
 class TransformerBlock(nn.Module):
     def __init__(self, cfg: GPTConfig):
         super().__init__()
-        self.ln1 = nn.LayerNorm(cfg.d_model)
+        self.norm1 = nn.RMSNorm(cfg.d_model, eps=1e-6)
         self.attn = CausalSelfAttention(cfg)
-        self.ln2 = nn.LayerNorm(cfg.d_model)
+        self.norm2 = nn.RMSNorm(cfg.d_model, eps=1e-6)
         self.ff = FeedForward(cfg)
 
     def forward(self, x, kv_cache=None):
-        out, kv_cache = self.attn(self.ln1(x), kv_cache)
+        out, kv_cache = self.attn(self.norm1(x), kv_cache)
         x = x + out
-        x = x + self.ff(self.ln2(x))
+        x = x + self.ff(self.norm2(x))
         return x, kv_cache
 
 
@@ -93,9 +134,8 @@ class GPT(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.token = nn.Embedding(cfg.vocab_size, cfg.d_model)
-        self.position = nn.Embedding(cfg.max_seq_len, cfg.d_model)
         self.blocks = nn.ModuleList(TransformerBlock(cfg) for _ in range(cfg.n_layers))
-        self.ln_f = nn.LayerNorm(cfg.d_model)
+        self.norm = nn.RMSNorm(cfg.d_model, eps=1e-6)
         self.head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.apply(self._init_weights)
 
@@ -112,16 +152,12 @@ class GPT(nn.Module):
 
         B, T = ids.shape
 
-        past_len = 0 if kv_caches is None else kv_caches[0][0].size(2)
+        offset = 0 if kv_caches is None else kv_caches[0][0].size(2)
 
-        if past_len + T > self.cfg.max_seq_len:
+        if offset + T > self.cfg.max_seq_len:
             raise ValueError("Maximum sequence length exceeded.")
 
-        positions = torch.arange(
-            past_len, past_len + T, device=ids.device
-        )
-
-        x = self.token(ids) + self.position(positions) # (B, T, d_model) + (T, d_model): broadcasting
+        x = self.token(ids)
 
         new_kv_caches = []
 
@@ -130,7 +166,7 @@ class GPT(nn.Module):
             x, kv_cache = block(x, kv_cache)
             new_kv_caches.append(kv_cache)
 
-        return self.head(self.ln_f(x)), new_kv_caches
+        return self.head(self.norm(x)), new_kv_caches
 
     @torch.inference_mode()
     def generate(self, ids, max_new_tokens: int):
