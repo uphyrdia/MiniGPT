@@ -23,6 +23,8 @@ class GPTConfig:
             raise ValueError("Use positive sizes and ensure d_model = n_heads * d_head.")
         if self.d_head % 2:
             raise ValueError("RoPE requires an even d_head.")
+        if self.n_heads % self.n_kv_heads:
+            raise ValueError("n_heads must be divisible by n_kv_heads.")
 
 
 class RotaryPositionEmbedding(nn.Module):
@@ -163,13 +165,20 @@ class GPT(nn.Module):
                 nn.init.zeros_(layer.bias)
     
     def forward(self, ids, t=0, k_caches=None, v_caches=None):
-        if ids.ndim != 2:
-            raise ValueError("Expected an input of shape [B, T].")
+        if ids.ndim != 2 or ids.size(1) == 0:
+            raise ValueError("Expected nonempty [B, T] input.")
+        if t < 0:
+            raise ValueError("Cache position must be nonnegative.")
+        if (k_caches is None) != (v_caches is None):
+            raise ValueError("Both K and V caches must be provided together.")
+        if t > 0 and k_caches is None:
+            raise ValueError("Nonzero cache position requires KV caches.")
+        
         B, T = ids.shape
-
+        
         if t + T > self.cfg.max_seq_len:
             raise ValueError("Maximum sequence length exceeded.")
-
+        
         mask = None
         if T > 1:
             mask = self.causal_mask[t:t + T, :t + T]
@@ -186,6 +195,22 @@ class GPT(nn.Module):
 
         return self.head(self.norm(x)), t + T
 
+    def allocate_kv_cache(self, batch_size, cache_len):
+        cfg = self.cfg
+
+        shape = (
+            cfg.n_layers,
+            batch_size,
+            cfg.n_kv_heads,
+            cache_len,
+            cfg.d_head,
+        )
+
+        k_caches = self.token.weight.new_empty(shape)
+        v_caches = self.token.weight.new_empty(shape)
+
+        return k_caches, v_caches
+
     @torch.inference_mode()
     def generate(self, ids, max_new_tokens: int):
         """Greedy baseline. Returns the prompt followed by the generated IDs."""
@@ -196,7 +221,7 @@ class GPT(nn.Module):
             raise ValueError("Maximum sequence length exceeded.")
 
         for _ in range(max_new_tokens):
-            logits, t = self(ids)
+            logits, _ = self(ids)
             logits = logits[:, -1, :]
             next_id = logits.argmax(dim=-1, keepdim=True)
             ids = torch.cat((ids, next_id), dim=1)
@@ -205,7 +230,7 @@ class GPT(nn.Module):
 
     @torch.inference_mode()
     def generate_cached(self, ids, max_new_tokens: int):
-        """Greedy autoregressive generation with a dynamic KV cache."""
+        """Greedy autoregressive generation with a preallocated KV cache."""
 
         if ids.ndim != 2 or ids.size(1) == 0 or max_new_tokens < 0:
             raise ValueError("Use a nonempty [B, T] prompt and a nonnegative token count.")
@@ -215,6 +240,10 @@ class GPT(nn.Module):
             return ids
 
         B, T = ids.shape
+
+        k_caches, v_caches = self.allocate_kv_cache(
+            B, T + max_new_tokens
+        )
 
         param = next(self.parameters())
         device, dtype = param.device, param.dtype
